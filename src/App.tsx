@@ -590,6 +590,9 @@ export const App: React.FC = () => {
       window.history.scrollRestoration = 'manual';
     }
     window.scrollTo(0, 0);
+    portalStateRef.current.expandProgress = 0;
+    portalStateRef.current.chamberProgress = 0;
+    portalStateRef.current.resolutionFade = 0;
     setScene('liquid-intro');
   }, []);
 
@@ -741,7 +744,7 @@ export const App: React.FC = () => {
   }, [reducedMotion]);
 
   useEffect(() => {
-    if (scene !== 'liquid-intro' || reducedMotion) return;
+    if (scene !== 'liquid-intro' || !sessionChecked || reducedMotion) return;
     const lenis = new Lenis({
       duration: 1.3,
       easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
@@ -761,10 +764,10 @@ export const App: React.FC = () => {
       lenis.destroy();
       lenisRef.current = null;
     };
-  }, [scene, reducedMotion]);
+  }, [scene, sessionChecked, reducedMotion]);
 
   useEffect(() => {
-    if (scene !== 'liquid-intro') return;
+    if (scene !== 'liquid-intro' || !sessionChecked) return;
     const track = trackRef.current;
     const scrollCue = scrollCueRef.current;
     if (!track) return;
@@ -792,12 +795,15 @@ export const App: React.FC = () => {
       tl.to({}, { duration: 0.23 }, 0.77);
     }, track);
 
+    const rafId = window.requestAnimationFrame(() => ScrollTrigger.refresh(true));
+
     return () => {
+      window.cancelAnimationFrame(rafId);
       scrollTlRef.current = null;
       textTlRef.current?.kill();
       ctx.revert();
     };
-  }, [scene, reducedMotion, playClosingText, resetClosingText]);
+  }, [scene, sessionChecked, reducedMotion, playClosingText, resetClosingText]);
 
   const handleRevealStart = useCallback(() => {
     introTweenRef.current?.kill();
