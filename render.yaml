@@ -1,17 +1,13 @@
-# Blueprint for deploying Year Diary on Render (or equivalent Docker PaaS).
-# IMPORTANT: Persistent disk requires a paid starter plan on Render.
-# Review pricing before creating paid infrastructure!
+# Free Blueprint: Render Free Web Service + Neon Free PostgreSQL ($0/month).
+# Zero persistent disk needed because all user accounts, diaries, wishes,
+# chambers, and soundtracks persist permanently in Neon PostgreSQL via DATABASE_URL.
 services:
   - type: web
     name: year-diary
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
     autoDeploy: true
-    disk:
-      name: diary-data
-      mountPath: /data
-      sizeGB: 5
     envVars:
       - key: NODE_ENV
         value: production
@@ -23,16 +19,8 @@ services:
         value: "true"
       - key: COOKIE_SECURE
         value: "true"
-      - key: DIARY_DATA_DIR
-        value: /data
-      - key: DIARY_DB_PATH
-        value: /data/diary.sqlite
-      - key: DIARY_BACKUP_DIR
-        value: /data/backups
-      - key: DIARY_BACKUP_KEEP
-        value: "14"
-      - key: DIARY_AUTO_BACKUP_HOURS
-        value: "24"
+      - key: DATABASE_URL
+        sync: false
       - key: ALLOWED_ORIGINS
         sync: false
       - key: RESEND_API_KEY

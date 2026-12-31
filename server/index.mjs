@@ -6,9 +6,14 @@ import {
   checkpointAndClose,
   cleanupExpiredTokens,
   createOnlineBackup,
-  db,
+  dbEngine,
   ensureDiaryYear,
+  execute,
   getSchemaVersion,
+  initDb,
+  isPostgres,
+  queryAll,
+  queryOne,
   withTransaction,
 } from './db.mjs';
 import {
@@ -44,11 +49,20 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   process.exit(1);
 }
 if (IS_PROD) {
-  if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-    console.warn('[config:warn] Email delivery not configured (RESEND_API_KEY / EMAIL_FROM missing). Password reset emails will be skipped until configured.');
+  if (!isPostgres) {
+    console.warn(
+      '[config:warn] DATABASE_URL not set; running on local SQLite. On ephemeral hosts (like Render Free), configure DATABASE_URL pointing to Neon PostgreSQL so user data is permanently preserved!',
+    );
   }
-  if (!process.env.ALLOWED_ORIGINS) {
-    console.warn('[config:warn] ALLOWED_ORIGINS not set; CSRF checks will match the request Host header only.');
+  if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
+    console.warn(
+      '[config:warn] Email delivery not configured (RESEND_API_KEY / EMAIL_FROM missing). Password reset emails will be skipped until configured.',
+    );
+  }
+  if (!process.env.ALLOWED_ORIGINS && !process.env.RENDER_EXTERNAL_URL) {
+    console.warn(
+      '[config:warn] ALLOWED_ORIGINS not set; CSRF checks will match the request Host header only.',
+    );
   }
 }
 
@@ -74,7 +88,7 @@ const pruneTimer = setInterval(() => {
     if (active.length === 0) rateBuckets.delete(key);
     else rateBuckets.set(key, active);
   }
-  cleanupExpiredTokens();
+  cleanupExpiredTokens().catch(() => {});
 }, 5 * 60_000);
 pruneTimer.unref();
 
@@ -162,38 +176,40 @@ function readJsonBody(req, maxBytes = 64 * 1024) {
   });
 }
 
-function getAuthenticatedUser(req) {
+function mapUser(row) {
+  return sanitizeUser({ ...row, id: Number(row.id) });
+}
+
+async function getAuthenticatedUser(req) {
   const cookies = parseCookies(req.headers.cookie);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken || rawToken.length > 256) return null;
 
   const tokenHash = hashToken(rawToken);
   const nowIso = new Date().toISOString();
-  const row = db
-    .prepare(
-      `SELECT u.id, u.full_name, u.email, u.username, u.created_at, s.id AS session_id
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`,
-    )
-    .get(tokenHash, nowIso);
+  const row = await queryOne(
+    `SELECT u.id, u.full_name, u.email, u.username, u.created_at, s.id AS session_id
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ?`,
+    [tokenHash, nowIso],
+  );
 
   if (!row) return null;
-  try {
-    db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(nowIso, row.session_id);
-  } catch {
-    // non-fatal telemetry update
-  }
-  return { user: sanitizeUser(row), sessionId: row.session_id, tokenHash };
+  execute('UPDATE sessions SET last_seen_at = ? WHERE id = ?', [nowIso, Number(row.session_id)]).catch(
+    () => {},
+  );
+  return { user: mapUser(row), sessionId: Number(row.session_id), tokenHash };
 }
 
-function createSessionForUser(userId, req) {
+async function createSessionForUser(userId, req) {
   const { token, hash } = createOpaqueToken();
   const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-  db.prepare(
+  await execute(
     'INSERT INTO sessions (user_id, token_hash, expires_at, last_seen_at) VALUES (?, ?, ?, ?)',
-  ).run(userId, hash, expiresAt, nowIso);
+    [userId, hash, expiresAt, nowIso],
+  );
   return buildSessionCookie(token, Math.floor(SESSION_TTL_MS / 1000), req);
 }
 
@@ -261,7 +277,6 @@ function serveStatic(req, res, pathname) {
   const safePath = path.normalize(decoded).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.resolve(distDir, `.${safePath === '/' ? '/index.html' : safePath}`);
 
-  // Strict directory boundary check (blocks /dist-other prefix tricks)
   if (filePath !== distDir && !filePath.startsWith(distDir + path.sep)) {
     setSecurityHeaders(req, res, true);
     res.writeHead(403);
@@ -294,19 +309,19 @@ const server = http.createServer(async (req, res) => {
   const method = (req.method || 'GET').toUpperCase();
 
   try {
-    // Reject cross-origin state-changing API requests (CSRF defense-in-depth)
     if (pathname.startsWith('/api/') && !isAllowedCsrfOrigin(req)) {
       return sendJson(req, res, 403, { error: 'Cross-origin request denied.' });
     }
 
     // ------------------------------------------------------------------
-    // HEALTH CHECK (verifies live DB connectivity without leaking paths)
+    // HEALTH CHECK
     // ------------------------------------------------------------------
     if (pathname === '/api/health' && method === 'GET') {
-      db.prepare('SELECT 1 AS ok').get();
+      await queryOne('SELECT 1 AS ok');
       return sendJson(req, res, 200, {
         ok: true,
-        schemaVersion: getSchemaVersion(),
+        engine: dbEngine,
+        schemaVersion: await getSchemaVersion(),
       });
     }
 
@@ -338,9 +353,7 @@ const server = http.createServer(async (req, res) => {
         fieldErrors.username = 'Username must be 3–24 characters (letters, numbers, ., _, -).';
       }
       const pwdErr = validatePassword(password);
-      if (pwdErr) {
-        fieldErrors.password = pwdErr;
-      }
+      if (pwdErr) fieldErrors.password = pwdErr;
       if (password !== confirmPassword) {
         fieldErrors.confirmPassword = 'Passwords do not match.';
       }
@@ -355,7 +368,9 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const existingEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+      const existingEmail = await queryOne('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [
+        email,
+      ]);
       if (existingEmail) {
         return sendJson(req, res, 409, {
           error: 'An account with that email address already exists.',
@@ -363,7 +378,10 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const existingUsername = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+      const existingUsername = await queryOne(
+        'SELECT id FROM users WHERE LOWER(username) = LOWER(?)',
+        [username],
+      );
       if (existingUsername) {
         return sendJson(req, res, 409, {
           error: 'That username is already taken.',
@@ -374,20 +392,16 @@ const server = http.createServer(async (req, res) => {
       const passwordHash = await hashPassword(password);
       const nowIso = new Date().toISOString();
 
-      const result = db
-        .prepare(
-          `INSERT INTO users (full_name, email, username, password_hash, terms_accepted_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(fullName, email, username, passwordHash, nowIso, nowIso);
-
-      const newUser = db
-        .prepare('SELECT id, full_name, email, username, created_at FROM users WHERE id = ?')
-        .get(result.lastInsertRowid);
+      const newUser = await queryOne(
+        `INSERT INTO users (full_name, email, username, password_hash, terms_accepted_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, full_name, email, username, created_at`,
+        [fullName, email, username, passwordHash, nowIso, nowIso, nowIso],
+      );
 
       return sendJson(req, res, 201, {
         message: 'Account created successfully. Please sign in to open your diary.',
-        user: sanitizeUser(newUser),
+        user: mapUser(newUser),
       });
     }
 
@@ -413,13 +427,12 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, 400, { error: 'Enter your email or username and password.' });
       }
 
-      const userRow = db
-        .prepare(
-          `SELECT id, full_name, email, username, password_hash, created_at
-           FROM users
-           WHERE email = ? OR username = ?`,
-        )
-        .get(identifier, identifier);
+      const userRow = await queryOne(
+        `SELECT id, full_name, email, username, password_hash, created_at
+         FROM users
+         WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)`,
+        [identifier, identifier],
+      );
 
       if (!userRow) {
         await equalizeLoginTiming(password);
@@ -431,24 +444,16 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, 401, { error: 'Invalid email/username or password.' });
       }
 
-      const cookie = createSessionForUser(userRow.id, req);
-      return sendJson(
-        req,
-        res,
-        200,
-        { user: sanitizeUser(userRow) },
-        { 'Set-Cookie': cookie },
-      );
+      const cookie = await createSessionForUser(Number(userRow.id), req);
+      return sendJson(req, res, 200, { user: mapUser(userRow) }, { 'Set-Cookie': cookie });
     }
 
     // ------------------------------------------------------------------
     // AUTH: CURRENT SESSION (/me)
     // ------------------------------------------------------------------
     if (pathname === '/api/auth/me' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       return sendJson(req, res, 200, { user: auth.user });
     }
 
@@ -456,20 +461,14 @@ const server = http.createServer(async (req, res) => {
     // AUTH: LOGOUT
     // ------------------------------------------------------------------
     if (pathname === '/api/auth/logout' && method === 'POST') {
-      const auth = getAuthenticatedUser(req);
+      const auth = await getAuthenticatedUser(req);
       if (auth) {
-        db.prepare('DELETE FROM sessions WHERE id = ? AND user_id = ?').run(
+        await execute('DELETE FROM sessions WHERE id = ? AND user_id = ?', [
           auth.sessionId,
           auth.user.id,
-        );
+        ]);
       }
-      return sendJson(
-        req,
-        res,
-        200,
-        { ok: true },
-        { 'Set-Cookie': clearSessionCookie(req) },
-      );
+      return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookie(req) });
     }
 
     // ------------------------------------------------------------------
@@ -487,16 +486,20 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, 400, { error: 'Enter a valid email address.' });
       }
 
-      const userRow = db.prepare('SELECT id, email FROM users WHERE email = ?').get(email);
+      const userRow = await queryOne(
+        'SELECT id, email FROM users WHERE LOWER(email) = LOWER(?)',
+        [email],
+      );
       let devResetToken = null;
 
       if (userRow) {
-        db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(userRow.id);
+        await execute('DELETE FROM password_resets WHERE user_id = ?', [Number(userRow.id)]);
         const { token, hash } = createOpaqueToken();
         const expiresAt = new Date(Date.now() + RESET_TTL_MS).toISOString();
-        db.prepare(
+        await execute(
           'INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)',
-        ).run(userRow.id, hash, expiresAt);
+          [Number(userRow.id), hash, expiresAt],
+        );
 
         const emailed = await sendPasswordResetEmail(userRow.email, token);
         if (!IS_PROD && !emailed) {
@@ -523,38 +526,37 @@ const server = http.createServer(async (req, res) => {
       const password = typeof body.password === 'string' ? body.password : '';
       const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
 
-      if (!token) {
-        return sendJson(req, res, 400, { error: 'Enter the reset code.' });
-      }
+      if (!token) return sendJson(req, res, 400, { error: 'Enter the reset code.' });
       const pwdErr = validatePassword(password);
-      if (pwdErr) {
-        return sendJson(req, res, 400, { error: pwdErr });
-      }
+      if (pwdErr) return sendJson(req, res, 400, { error: pwdErr });
       if (password !== confirmPassword) {
         return sendJson(req, res, 400, { error: 'Passwords do not match.' });
       }
 
       const tokenHash = hashToken(token);
       const nowIso = new Date().toISOString();
-      const resetRow = db
-        .prepare(
-          `SELECT id, user_id
-           FROM password_resets
-           WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
-        )
-        .get(tokenHash, nowIso);
+      const resetRow = await queryOne(
+        `SELECT id, user_id
+         FROM password_resets
+         WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+        [tokenHash, nowIso],
+      );
 
       if (!resetRow) {
         return sendJson(req, res, 400, { error: 'Reset code is invalid or has expired.' });
       }
 
       const newHash = await hashPassword(password);
-      withTransaction(() => {
-        db.prepare(
+      await withTransaction(async () => {
+        await execute(
           'UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?',
-        ).run(newHash, nowIso, nowIso, resetRow.user_id);
-        db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(nowIso, resetRow.id);
-        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(resetRow.user_id);
+          [newHash, nowIso, nowIso, Number(resetRow.user_id)],
+        );
+        await execute('UPDATE password_resets SET used_at = ? WHERE id = ?', [
+          nowIso,
+          Number(resetRow.id),
+        ]);
+        await execute('DELETE FROM sessions WHERE user_id = ?', [Number(resetRow.user_id)]);
       });
 
       return sendJson(
@@ -567,10 +569,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ------------------------------------------------------------------
-    // ACCOUNT & PRIVACY CONTROLS (strictly scoped to authenticated user)
+    // ACCOUNT & PRIVACY CONTROLS
     // ------------------------------------------------------------------
     if (pathname === '/api/account/change-password' && method === 'POST') {
-      const auth = getAuthenticatedUser(req);
+      const auth = await getAuthenticatedUser(req);
       if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       if (isRateLimited(`cpw:${auth.user.id}`, 10)) {
         return sendJson(req, res, 429, { error: 'Too many attempts. Please wait a moment.' });
@@ -581,9 +583,9 @@ const server = http.createServer(async (req, res) => {
       const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
       const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
 
-      const userRow = db
-        .prepare('SELECT id, password_hash FROM users WHERE id = ?')
-        .get(auth.user.id);
+      const userRow = await queryOne('SELECT id, password_hash FROM users WHERE id = ?', [
+        auth.user.id,
+      ]);
       if (!userRow || !(await verifyPassword(currentPassword, userRow.password_hash))) {
         return sendJson(req, res, 401, { error: 'Current password is incorrect.' });
       }
@@ -595,15 +597,14 @@ const server = http.createServer(async (req, res) => {
 
       const newHash = await hashPassword(newPassword);
       const nowIso = new Date().toISOString();
-      let freshCookie = '';
-      withTransaction(() => {
-        db.prepare(
+      const freshCookie = await withTransaction(async () => {
+        await execute(
           'UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?',
-        ).run(newHash, nowIso, nowIso, auth.user.id);
-        // Revoke ALL existing sessions, then rotate a brand new session for this browser
-        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(auth.user.id);
-        freshCookie = createSessionForUser(auth.user.id, req);
+          [newHash, nowIso, nowIso, auth.user.id],
+        );
+        await execute('DELETE FROM sessions WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM password_resets WHERE user_id = ?', [auth.user.id]);
+        return createSessionForUser(auth.user.id, req);
       });
 
       return sendJson(
@@ -616,46 +617,53 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/account/export' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
+      const auth = await getAuthenticatedUser(req);
       if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
 
-      const years = db
-        .prepare('SELECT diary_year, created_at, updated_at FROM diary_years WHERE user_id = ? ORDER BY diary_year DESC')
-        .all(auth.user.id);
-      const entries = db
-        .prepare(
-          `SELECT id, entry_date, title, body, created_at, updated_at
-           FROM diary_entries WHERE user_id = ? ORDER BY entry_date DESC, id DESC`,
-        )
-        .all(auth.user.id);
-      const chambers = db
-        .prepare(
-          `SELECT diary_year, chamber_index, title, body, unlocked_at, created_at, updated_at
-           FROM wish_chambers WHERE user_id = ? ORDER BY diary_year DESC, chamber_index ASC`,
-        )
-        .all(auth.user.id);
-      const soundtracks = db
-        .prepare(
-          `SELECT entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, updated_at
-           FROM diary_soundtracks WHERE user_id = ? ORDER BY entry_date DESC`,
-        )
-        .all(auth.user.id);
+      const years = await queryAll(
+        'SELECT diary_year, created_at, updated_at FROM diary_years WHERE user_id = ? ORDER BY diary_year DESC',
+        [auth.user.id],
+      );
+      const entries = await queryAll(
+        `SELECT id, entry_date, title, body, created_at, updated_at
+         FROM diary_entries WHERE user_id = ? ORDER BY entry_date DESC, id DESC`,
+        [auth.user.id],
+      );
+      const chambers = await queryAll(
+        `SELECT diary_year, chamber_index, title, body, unlocked_at, created_at, updated_at
+         FROM wish_chambers WHERE user_id = ? ORDER BY diary_year DESC, chamber_index ASC`,
+        [auth.user.id],
+      );
+      const soundtracks = await queryAll(
+        `SELECT entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, updated_at
+         FROM diary_soundtracks WHERE user_id = ? ORDER BY entry_date DESC`,
+        [auth.user.id],
+      );
 
-      const payload = {
-        exportedAt: new Date().toISOString(),
-        account: auth.user,
-        years,
-        entries,
-        chambers,
-        soundtracks,
-      };
-      return sendJson(req, res, 200, payload, {
-        'Content-Disposition': `attachment; filename="year-diary-export-${auth.user.username}.json"`,
-      });
+      return sendJson(
+        req,
+        res,
+        200,
+        {
+          exportedAt: new Date().toISOString(),
+          account: auth.user,
+          years,
+          entries: entries.map((e) => ({ ...e, id: Number(e.id) })),
+          chambers: chambers.map((c) => ({
+            ...c,
+            diary_year: Number(c.diary_year),
+            chamber_index: Number(c.chamber_index),
+          })),
+          soundtracks,
+        },
+        {
+          'Content-Disposition': `attachment; filename="year-diary-export-${auth.user.username}.json"`,
+        },
+      );
     }
 
     if (pathname === '/api/account' && method === 'DELETE') {
-      const auth = getAuthenticatedUser(req);
+      const auth = await getAuthenticatedUser(req);
       if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       if (isRateLimited(`delacct:${auth.user.id}`, 8)) {
         return sendJson(req, res, 429, { error: 'Too many attempts. Please wait a moment.' });
@@ -666,24 +674,26 @@ const server = http.createServer(async (req, res) => {
       const confirm = typeof body.confirm === 'string' ? body.confirm.trim() : '';
 
       if (confirm !== 'DELETE') {
-        return sendJson(req, res, 400, { error: 'Type DELETE to confirm permanent account deletion.' });
+        return sendJson(req, res, 400, {
+          error: 'Type DELETE to confirm permanent account deletion.',
+        });
       }
-      const userRow = db
-        .prepare('SELECT id, password_hash FROM users WHERE id = ?')
-        .get(auth.user.id);
+      const userRow = await queryOne('SELECT id, password_hash FROM users WHERE id = ?', [
+        auth.user.id,
+      ]);
       if (!userRow || !(await verifyPassword(password, userRow.password_hash))) {
         return sendJson(req, res, 401, { error: 'Password is incorrect.' });
       }
 
-      withTransaction(() => {
-        db.prepare('DELETE FROM diary_soundtracks WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM diary_entries WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM wish_chambers WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM diary_years WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM user_preferences WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(auth.user.id);
-        db.prepare('DELETE FROM users WHERE id = ?').run(auth.user.id);
+      await withTransaction(async () => {
+        await execute('DELETE FROM diary_soundtracks WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM diary_entries WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM wish_chambers WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM diary_years WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM user_preferences WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM password_resets WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM sessions WHERE user_id = ?', [auth.user.id]);
+        await execute('DELETE FROM users WHERE id = ?', [auth.user.id]);
       });
 
       return sendJson(
@@ -699,24 +709,23 @@ const server = http.createServer(async (req, res) => {
     // PROTECTED DIARY YEARS LIST & DELETE YEAR
     // ------------------------------------------------------------------
     if (pathname === '/api/diary/years' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
+      const auth = await getAuthenticatedUser(req);
       if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
 
-      const rows = db
-        .prepare(
-          `SELECT y.diary_year,
-                  (SELECT COUNT(*) FROM diary_entries e WHERE e.user_id = y.user_id AND substr(e.entry_date, 1, 4) = CAST(y.diary_year AS TEXT)) AS entry_count,
-                  (SELECT COUNT(*) FROM wish_chambers c WHERE c.user_id = y.user_id AND c.diary_year = y.diary_year) AS chamber_count,
-                  (SELECT COUNT(*) FROM diary_soundtracks s WHERE s.user_id = y.user_id AND substr(s.entry_date, 1, 4) = CAST(y.diary_year AS TEXT)) AS soundtrack_count
-           FROM diary_years y
-           WHERE y.user_id = ?
-           ORDER BY y.diary_year DESC`,
-        )
-        .all(auth.user.id);
+      const rows = await queryAll(
+        `SELECT y.diary_year,
+                (SELECT COUNT(*) FROM diary_entries e WHERE e.user_id = y.user_id AND substr(e.entry_date, 1, 4) = CAST(y.diary_year AS TEXT)) AS entry_count,
+                (SELECT COUNT(*) FROM wish_chambers c WHERE c.user_id = y.user_id AND c.diary_year = y.diary_year) AS chamber_count,
+                (SELECT COUNT(*) FROM diary_soundtracks s WHERE s.user_id = y.user_id AND substr(s.entry_date, 1, 4) = CAST(y.diary_year AS TEXT)) AS soundtrack_count
+         FROM diary_years y
+         WHERE y.user_id = ?
+         ORDER BY y.diary_year DESC`,
+        [auth.user.id],
+      );
 
       return sendJson(req, res, 200, {
         years: rows.map((r) => ({
-          year: r.diary_year,
+          year: Number(r.diary_year),
           entryCount: Number(r.entry_count),
           chamberCount: Number(r.chamber_count),
           soundtrackCount: Number(r.soundtrack_count),
@@ -726,42 +735,40 @@ const server = http.createServer(async (req, res) => {
 
     const deleteYearMatch = pathname.match(/^\/api\/diary\/year\/(\d{4})$/);
     if (deleteYearMatch && method === 'DELETE') {
-      const auth = getAuthenticatedUser(req);
+      const auth = await getAuthenticatedUser(req);
       if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const targetYear = Number(deleteYearMatch[1]);
       if (targetYear < 1000 || targetYear > 9999) {
         return sendJson(req, res, 400, { error: 'Invalid year.' });
       }
       const prefix = `${targetYear}-%`;
-      withTransaction(() => {
-        db.prepare('DELETE FROM diary_soundtracks WHERE user_id = ? AND entry_date LIKE ?').run(
+      await withTransaction(async () => {
+        await execute('DELETE FROM diary_soundtracks WHERE user_id = ? AND entry_date LIKE ?', [
           auth.user.id,
           prefix,
-        );
-        db.prepare('DELETE FROM diary_entries WHERE user_id = ? AND entry_date LIKE ?').run(
+        ]);
+        await execute('DELETE FROM diary_entries WHERE user_id = ? AND entry_date LIKE ?', [
           auth.user.id,
           prefix,
-        );
-        db.prepare('DELETE FROM wish_chambers WHERE user_id = ? AND diary_year = ?').run(
+        ]);
+        await execute('DELETE FROM wish_chambers WHERE user_id = ? AND diary_year = ?', [
           auth.user.id,
           targetYear,
-        );
-        db.prepare('DELETE FROM diary_years WHERE user_id = ? AND diary_year = ?').run(
+        ]);
+        await execute('DELETE FROM diary_years WHERE user_id = ? AND diary_year = ?', [
           auth.user.id,
           targetYear,
-        );
+        ]);
       });
       return sendJson(req, res, 200, { ok: true, year: targetYear });
     }
 
     // ------------------------------------------------------------------
-    // PROTECTED DIARY ROUTES (strictly scoped to authenticated user)
+    // PROTECTED DIARY ROUTES
     // ------------------------------------------------------------------
     if (pathname === '/api/diary' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Please sign in to access your diary.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Please sign in to access your diary.' });
 
       const yearParam = url.searchParams.get('year');
       const dateParam = url.searchParams.get('date');
@@ -777,24 +784,25 @@ const server = http.createServer(async (req, res) => {
 
       let rows;
       if (dateParam && isValidCalendarDate(dateParam)) {
-        rows = db
-          .prepare(`${baseSelect} WHERE e.user_id = ? AND e.entry_date = ? ORDER BY e.id DESC`)
-          .all(auth.user.id, dateParam);
+        rows = await queryAll(
+          `${baseSelect} WHERE e.user_id = ? AND e.entry_date = ? ORDER BY e.id DESC`,
+          [auth.user.id, dateParam],
+        );
       } else if (yearParam && /^\d{4}$/.test(yearParam)) {
-        rows = db
-          .prepare(
-            `${baseSelect} WHERE e.user_id = ? AND e.entry_date LIKE ? ORDER BY e.entry_date DESC, e.id DESC`,
-          )
-          .all(auth.user.id, `${yearParam}-%`);
+        rows = await queryAll(
+          `${baseSelect} WHERE e.user_id = ? AND e.entry_date LIKE ? ORDER BY e.entry_date DESC, e.id DESC`,
+          [auth.user.id, `${yearParam}-%`],
+        );
       } else {
-        rows = db
-          .prepare(`${baseSelect} WHERE e.user_id = ? ORDER BY e.entry_date DESC, e.id DESC`)
-          .all(auth.user.id);
+        rows = await queryAll(
+          `${baseSelect} WHERE e.user_id = ? ORDER BY e.entry_date DESC, e.id DESC`,
+          [auth.user.id],
+        );
       }
 
       return sendJson(req, res, 200, {
         entries: rows.map((r) => ({
-          id: r.id,
+          id: Number(r.id),
           entryDate: r.entry_date,
           title: r.title,
           body: r.body,
@@ -817,10 +825,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/diary' && method === 'POST') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Please sign in to write in your diary.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Please sign in to write in your diary.' });
+
       const body = await readJsonBody(req);
       const rawDate = typeof body.entryDate === 'string' ? body.entryDate.trim() : '';
       let entryDate = new Date().toISOString().slice(0, 10);
@@ -841,27 +848,19 @@ const server = http.createServer(async (req, res) => {
       }
 
       const nowIso = new Date().toISOString();
-      const created = withTransaction(() => {
-        ensureDiaryYear(auth.user.id, Number(entryDate.slice(0, 4)));
-        const result = db
-          .prepare(
-            `INSERT INTO diary_entries (user_id, entry_date, title, body, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-          )
-          .run(auth.user.id, entryDate, title, content, nowIso, nowIso);
-
-        return db
-          .prepare(
-            `SELECT id, entry_date, title, body, created_at, updated_at
-             FROM diary_entries
-             WHERE id = ? AND user_id = ?`,
-          )
-          .get(result.lastInsertRowid, auth.user.id);
+      const created = await withTransaction(async () => {
+        await ensureDiaryYear(auth.user.id, Number(entryDate.slice(0, 4)));
+        return queryOne(
+          `INSERT INTO diary_entries (user_id, entry_date, title, body, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           RETURNING id, entry_date, title, body, created_at, updated_at`,
+          [auth.user.id, entryDate, title, content, nowIso, nowIso],
+        );
       });
 
       return sendJson(req, res, 201, {
         entry: {
-          id: created.id,
+          id: Number(created.id),
           entryDate: created.entry_date,
           title: created.title,
           body: created.body,
@@ -873,10 +872,8 @@ const server = http.createServer(async (req, res) => {
 
     const entryIdMatch = pathname.match(/^\/api\/diary\/(\d+)$/);
     if (entryIdMatch && method === 'PUT') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const entryId = Number(entryIdMatch[1]);
       const body = await readJsonBody(req);
       const title = typeof body.title === 'string' ? body.title.trim() : '';
@@ -890,29 +887,19 @@ const server = http.createServer(async (req, res) => {
       }
 
       const nowIso = new Date().toISOString();
-      const result = db
-        .prepare(
-          `UPDATE diary_entries
-           SET title = ?, body = ?, updated_at = ?
-           WHERE id = ? AND user_id = ?`,
-        )
-        .run(title, content, nowIso, entryId, auth.user.id);
+      const updated = await queryOne(
+        `UPDATE diary_entries
+         SET title = ?, body = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?
+         RETURNING id, entry_date, title, body, created_at, updated_at`,
+        [title, content, nowIso, entryId, auth.user.id],
+      );
 
-      if (result.changes === 0) {
-        return sendJson(req, res, 404, { error: 'Entry not found.' });
-      }
-
-      const updated = db
-        .prepare(
-          `SELECT id, entry_date, title, body, created_at, updated_at
-           FROM diary_entries
-           WHERE id = ? AND user_id = ?`,
-        )
-        .get(entryId, auth.user.id);
+      if (!updated) return sendJson(req, res, 404, { error: 'Entry not found.' });
 
       return sendJson(req, res, 200, {
         entry: {
-          id: updated.id,
+          id: Number(updated.id),
           entryDate: updated.entry_date,
           title: updated.title,
           body: updated.body,
@@ -923,45 +910,38 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (entryIdMatch && method === 'DELETE') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const entryId = Number(entryIdMatch[1]);
-      const result = db
-        .prepare('DELETE FROM diary_entries WHERE id = ? AND user_id = ?')
-        .run(entryId, auth.user.id);
-
-      if (result.changes === 0) {
-        return sendJson(req, res, 404, { error: 'Entry not found.' });
-      }
+      const result = await execute('DELETE FROM diary_entries WHERE id = ? AND user_id = ?', [
+        entryId,
+        auth.user.id,
+      ]);
+      if (result.changes === 0) return sendJson(req, res, 404, { error: 'Entry not found.' });
       return sendJson(req, res, 200, { ok: true });
     }
 
     // ------------------------------------------------------------------
-    // PROTECTED WISH CHAMBERS ROUTES (independent persistent compartments)
+    // PROTECTED WISH CHAMBERS
     // ------------------------------------------------------------------
     if (pathname === '/api/chambers' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Please sign in to open your memory vault.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Please sign in to open your memory vault.' });
       const yearParam = Number(url.searchParams.get('year'));
       if (!Number.isInteger(yearParam) || yearParam < 1000 || yearParam > 9999) {
         return sendJson(req, res, 400, { error: 'Valid 4-digit year query parameter required.' });
       }
-      const rows = db
-        .prepare(
-          `SELECT chamber_index, title, body, unlocked_at, updated_at
-           FROM wish_chambers
-           WHERE user_id = ? AND diary_year = ?
-           ORDER BY chamber_index ASC`,
-        )
-        .all(auth.user.id, yearParam);
+      const rows = await queryAll(
+        `SELECT chamber_index, title, body, unlocked_at, updated_at
+         FROM wish_chambers
+         WHERE user_id = ? AND diary_year = ?
+         ORDER BY chamber_index ASC`,
+        [auth.user.id, yearParam],
+      );
 
       return sendJson(req, res, 200, {
         chambers: rows.map((r) => ({
-          chamberIndex: r.chamber_index,
+          chamberIndex: Number(r.chamber_index),
           title: r.title,
           body: r.body,
           unlockedAt: r.unlocked_at,
@@ -972,10 +952,8 @@ const server = http.createServer(async (req, res) => {
 
     const chamberMatch = pathname.match(/^\/api\/chambers\/(\d{4})\/(\d+)$/);
     if (chamberMatch && method === 'PUT') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const diaryYear = Number(chamberMatch[1]);
       const chamberIndex = Number(chamberMatch[2]);
       if (diaryYear < 1000 || diaryYear > 9999 || chamberIndex < 1 || chamberIndex > 12) {
@@ -986,9 +964,9 @@ const server = http.createServer(async (req, res) => {
       const content = typeof body.body === 'string' ? body.body.trim().slice(0, 12000) : '';
       const nowIso = new Date().toISOString();
 
-      withTransaction(() => {
-        ensureDiaryYear(auth.user.id, diaryYear);
-        db.prepare(
+      await withTransaction(async () => {
+        await ensureDiaryYear(auth.user.id, diaryYear);
+        await execute(
           `INSERT INTO wish_chambers (user_id, diary_year, chamber_index, title, body, unlocked_at, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(user_id, diary_year, chamber_index)
@@ -996,7 +974,8 @@ const server = http.createServer(async (req, res) => {
                          body = excluded.body,
                          unlocked_at = COALESCE(wish_chambers.unlocked_at, excluded.unlocked_at),
                          updated_at = excluded.updated_at`,
-        ).run(auth.user.id, diaryYear, chamberIndex, title, content, nowIso, nowIso, nowIso);
+          [auth.user.id, diaryYear, chamberIndex, title, content, nowIso, nowIso, nowIso],
+        );
       });
 
       return sendJson(req, res, 200, {
@@ -1011,13 +990,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ------------------------------------------------------------------
-    // SPOTIFY PUBLIC oEMBED METADATA LOOKUP (strictly allowlisted track ID)
+    // SPOTIFY PUBLIC oEMBED METADATA LOOKUP
     // ------------------------------------------------------------------
     if (pathname === '/api/spotify/oembed' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       if (isRateLimited(`spotify:${auth.user.id}`, 30)) {
         return sendJson(req, res, 429, { error: 'Too many lookups. Please wait a moment.' });
       }
@@ -1074,7 +1051,7 @@ const server = http.createServer(async (req, res) => {
           artworkUrl = oe.thumbnail_url;
         }
       } catch {
-        // Fallback gracefully if offline/timeout so embed playback still works
+        // Fallback gracefully
       }
 
       if (artist === 'Spotify') {
@@ -1104,7 +1081,7 @@ const server = http.createServer(async (req, res) => {
             }
           }
         } catch {
-          // Keep clean fallback
+          // Keep fallback
         }
       }
 
@@ -1121,32 +1098,28 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ------------------------------------------------------------------
-    // PROTECTED DIARY SOUNDTRACKS (strictly verified ownership incl. FK!)
+    // PROTECTED DIARY SOUNDTRACKS
     // ------------------------------------------------------------------
     if (pathname === '/api/soundtracks' && method === 'GET') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const yearParam = url.searchParams.get('year');
       const rows =
         yearParam && /^\d{4}$/.test(yearParam)
-          ? db
-              .prepare(
-                `SELECT entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, updated_at
-                 FROM diary_soundtracks
-                 WHERE user_id = ? AND entry_date LIKE ?
-                 ORDER BY entry_date DESC`,
-              )
-              .all(auth.user.id, `${yearParam}-%`)
-          : db
-              .prepare(
-                `SELECT entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, updated_at
-                 FROM diary_soundtracks
-                 WHERE user_id = ?
-                 ORDER BY entry_date DESC`,
-              )
-              .all(auth.user.id);
+          ? await queryAll(
+              `SELECT entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, updated_at
+               FROM diary_soundtracks
+               WHERE user_id = ? AND entry_date LIKE ?
+               ORDER BY entry_date DESC`,
+              [auth.user.id, `${yearParam}-%`],
+            )
+          : await queryAll(
+              `SELECT entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, updated_at
+               FROM diary_soundtracks
+               WHERE user_id = ?
+               ORDER BY entry_date DESC`,
+              [auth.user.id],
+            );
 
       return sendJson(req, res, 200, {
         soundtracks: rows.map((r) => ({
@@ -1164,10 +1137,8 @@ const server = http.createServer(async (req, res) => {
 
     const soundtrackMatch = pathname.match(/^\/api\/soundtracks\/(\d{4}-\d{2}-\d{2})$/);
     if (soundtrackMatch && method === 'PUT') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const entryDate = soundtrackMatch[1];
       if (!isValidCalendarDate(entryDate)) {
         return sendJson(req, res, 400, { error: 'Invalid calendar date.' });
@@ -1192,25 +1163,25 @@ const server = http.createServer(async (req, res) => {
           ? body.artworkUrl.slice(0, 500)
           : null;
 
-      // Verify ownership of any supplied diaryEntryId (prevents cross-user FK IDOR!)
       let verifiedDiaryEntryId = null;
       if (body.diaryEntryId !== undefined && body.diaryEntryId !== null) {
         if (!Number.isInteger(body.diaryEntryId) || body.diaryEntryId < 1) {
           return sendJson(req, res, 400, { error: 'Invalid diary entry reference.' });
         }
-        const ownedEntry = db
-          .prepare('SELECT id FROM diary_entries WHERE id = ? AND user_id = ?')
-          .get(body.diaryEntryId, auth.user.id);
+        const ownedEntry = await queryOne(
+          'SELECT id FROM diary_entries WHERE id = ? AND user_id = ?',
+          [body.diaryEntryId, auth.user.id],
+        );
         if (!ownedEntry) {
           return sendJson(req, res, 404, { error: 'Diary entry not found.' });
         }
-        verifiedDiaryEntryId = ownedEntry.id;
+        verifiedDiaryEntryId = Number(ownedEntry.id);
       }
 
       const nowIso = new Date().toISOString();
-      withTransaction(() => {
-        ensureDiaryYear(auth.user.id, Number(entryDate.slice(0, 4)));
-        db.prepare(
+      await withTransaction(async () => {
+        await ensureDiaryYear(auth.user.id, Number(entryDate.slice(0, 4)));
+        await execute(
           `INSERT INTO diary_soundtracks
              (user_id, diary_entry_id, entry_date, spotify_track_id, spotify_url, title, artist, album_name, artwork_url, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1223,18 +1194,19 @@ const server = http.createServer(async (req, res) => {
                          album_name = excluded.album_name,
                          artwork_url = excluded.artwork_url,
                          updated_at = excluded.updated_at`,
-        ).run(
-          auth.user.id,
-          verifiedDiaryEntryId,
-          entryDate,
-          trackId,
-          spotifyUrl,
-          title,
-          artist,
-          albumName,
-          artworkUrl,
-          nowIso,
-          nowIso,
+          [
+            auth.user.id,
+            verifiedDiaryEntryId,
+            entryDate,
+            trackId,
+            spotifyUrl,
+            title,
+            artist,
+            albumName,
+            artworkUrl,
+            nowIso,
+            nowIso,
+          ],
         );
       });
 
@@ -1253,15 +1225,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (soundtrackMatch && method === 'DELETE') {
-      const auth = getAuthenticatedUser(req);
-      if (!auth) {
-        return sendJson(req, res, 401, { error: 'Authentication required.' });
-      }
+      const auth = await getAuthenticatedUser(req);
+      if (!auth) return sendJson(req, res, 401, { error: 'Authentication required.' });
       const entryDate = soundtrackMatch[1];
-      db.prepare('DELETE FROM diary_soundtracks WHERE user_id = ? AND entry_date = ?').run(
+      await execute('DELETE FROM diary_soundtracks WHERE user_id = ? AND entry_date = ?', [
         auth.user.id,
         entryDate,
-      );
+      ]);
       return sendJson(req, res, 200, { ok: true });
     }
 
@@ -1277,7 +1247,6 @@ const server = http.createServer(async (req, res) => {
     if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
       return sendJson(req, res, 413, { error: 'Request payload is too large.' });
     }
-    // Never log diary content, cookies, or request bodies
     console.error('[server:error]', {
       method,
       pathname,
@@ -1288,17 +1257,16 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Optional in-process daily backup scheduler (ideal for single-disk hosts like Render,
-// where a separate Cron Job cannot mount the web service's persistent disk).
+// Automatic daily online backup scheduler (SQLite mode only; Neon manages Postgres backups!)
 const autoBackupHours = Number(
-  process.env.DIARY_AUTO_BACKUP_HOURS ?? (IS_PROD ? 24 : 0),
+  process.env.DIARY_AUTO_BACKUP_HOURS ?? (IS_PROD && !isPostgres ? 24 : 0),
 );
 let autoBackupTimer = null;
-if (Number.isFinite(autoBackupHours) && autoBackupHours > 0) {
+if (!isPostgres && Number.isFinite(autoBackupHours) && autoBackupHours > 0) {
   const keepLast = Math.max(1, Number(process.env.DIARY_BACKUP_KEEP || 14));
-  const runScheduledBackup = () => {
+  const runScheduledBackup = async () => {
     try {
-      const snap = createOnlineBackup(undefined, keepLast);
+      const snap = await createOnlineBackup(undefined, keepLast);
       console.log(`[backup:auto] ok bytes=${snap.bytes} integrity=${snap.integrity}`);
     } catch (err) {
       console.error('[backup:auto:error]', err instanceof Error ? err.name : 'Error');
@@ -1308,7 +1276,6 @@ if (Number.isFinite(autoBackupHours) && autoBackupHours > 0) {
   autoBackupTimer.unref();
 }
 
-// Safe shutdown handling so WAL checkpoints cleanly before container exit
 let shuttingDown = false;
 function gracefulShutdown(signal) {
   if (shuttingDown) return;
@@ -1316,12 +1283,12 @@ function gracefulShutdown(signal) {
   console.log(`[server] ${signal} received, closing cleanly...`);
   clearInterval(pruneTimer);
   if (autoBackupTimer) clearInterval(autoBackupTimer);
-  server.close(() => {
-    checkpointAndClose();
+  server.close(async () => {
+    await checkpointAndClose();
     process.exit(0);
   });
-  setTimeout(() => {
-    checkpointAndClose();
+  setTimeout(async () => {
+    await checkpointAndClose();
     process.exit(0);
   }, 5000).unref();
 }
@@ -1329,6 +1296,17 @@ function gracefulShutdown(signal) {
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
-server.listen(PORT, HOST, () => {
-  console.log(`Year Diary server listening on http://${HOST}:${PORT} (mode=${IS_PROD ? 'production' : 'development'}, schema=v${getSchemaVersion()})`);
+async function start() {
+  await initDb();
+  const schemaVersion = await getSchemaVersion();
+  server.listen(PORT, HOST, () => {
+    console.log(
+      `Year Diary server listening on http://${HOST}:${PORT} (mode=${IS_PROD ? 'production' : 'development'}, engine=${dbEngine}, schema=v${schemaVersion})`,
+    );
+  });
+}
+
+start().catch((err) => {
+  console.error('[startup:error]', err instanceof Error ? err.message : String(err));
+  process.exit(1);
 });

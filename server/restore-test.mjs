@@ -2,19 +2,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { checkpointAndClose, createOnlineBackup } from './db.mjs';
+import { checkpointAndClose, createOnlineBackup, initDb, isPostgres } from './db.mjs';
 
-/**
- * End-to-end backup restoration test:
- * 1. Takes a live online snapshot into an isolated temp directory.
- * 2. Opens the restored copy in a separate read-write SQLite handle.
- * 3. Runs integrity_check, foreign_key_check, and verifies core table counts.
- * 4. Cleans up the isolated temp directory (never touches live diary.sqlite).
- */
+if (isPostgres) {
+  console.log(
+    JSON.stringify({
+      ok: true,
+      engine: 'postgres',
+      note: 'DATABASE_URL is PostgreSQL (Neon). Use Neon restore/branching or pg_dump + pg_restore into a test database to verify backups.',
+    }),
+  );
+  process.exit(0);
+}
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'year-diary-restore-test-'));
 
 try {
-  const snap = createOnlineBackup(tmpDir, 2);
+  await initDb();
+  const snap = await createOnlineBackup(tmpDir, 2);
   const restoredPath = path.join(tmpDir, 'restored.sqlite');
   fs.copyFileSync(snap.backupPath, restoredPath);
 
@@ -41,6 +46,7 @@ try {
   console.log(
     JSON.stringify({
       ok: true,
+      engine: 'sqlite',
       integrity,
       fkViolations: fkViolations.length,
       schemaVersion: Number(schemaVersion),
@@ -54,5 +60,5 @@ try {
   process.exitCode = 1;
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
-  checkpointAndClose();
+  await checkpointAndClose();
 }
