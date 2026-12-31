@@ -1,0 +1,20 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Environment files & secrets (never commit!)
+.env
+.env.*
+!.env.example
+
+# Persistent local database & backups
+server/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Logs & OS noise
+*.log
+.DS_Store
+Thumbs.db
